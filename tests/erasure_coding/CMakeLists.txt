@@ -1,4 +1,6 @@
 target_add_test(test_erasure_coding erasure-coding test-fabric-lib)
+target_link_options(test_erasure_coding PRIVATE
+    "LINKER:--wrap=liberasurecode_get_fragment_metadata,--wrap=liberasurecode_encode_cleanup")
 
 add_executable(test_static_isal TestStaticIsal.c)
 target_link_libraries(test_static_isal PRIVATE liberasurecode)

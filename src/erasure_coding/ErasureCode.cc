@@ -1,6 +1,7 @@
 #include "ErasureCode.h"
 
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <liberasurecode/erasurecode.h>
 #include <liberasurecode/erasurecode_custom.h>
 
@@ -92,32 +93,36 @@ Result<std::unique_ptr<IEncodeFragments>> ErasureCode::encode(std::span<uint8_t>
   char **encodedParity = nullptr;
   uint64_t fragmentLen = 0;
   auto ret = liberasurecode_encode(desc_, (char *)data.data(), data.size(), &encodedData, &encodedParity, &fragmentLen);
-  if (ret == 0) {
-    std::vector<FragmentMeta> meta;
-    for (uint32_t i = 0; i < args_.dataFragments; i++) {
-      FragmentMeta m;
-      fragment_metadata_t metaInternal;
-      // TODO: error handling
-      liberasurecode_get_fragment_metadata(encodedData[i], &metaInternal);
-      m.idx = metaInternal.idx;
-      m.size = metaInternal.size;
-      m.encodingArgs = args_;
-      meta.push_back(m);
-    }
-    for (uint32_t i = 0; i < args_.parityFragments; i++) {
-      FragmentMeta m;
-      fragment_metadata_t metaInternal;
-      // TODO: error handling
-      liberasurecode_get_fragment_metadata(encodedParity[i], &metaInternal);
-      m.idx = metaInternal.idx;
-      m.size = metaInternal.size;
-      m.encodingArgs = args_;
-      meta.push_back(m);
-    }
-    return std::make_unique<EncodeFragments>(shared_from_this(), encodedData, encodedParity, fragmentLen, meta);
-  } else {
+  if (ret != 0) {
     return makeError(StorageClientCode::kErasureCodeError, fmt::format("liberasurecode_encode error {}", ret));
   }
+
+  // EncodeFragments frees the encoded buffers once it owns them; free them here on earlier returns.
+  auto cleanup = folly::makeGuard([&] {
+    auto err = liberasurecode_encode_cleanup(desc_, encodedData, encodedParity);
+    XLOGF_IF(ERR, err != 0, "liberasurecode_encode_cleanup error {}", err);
+  });
+
+  std::vector<FragmentMeta> meta;
+  meta.reserve(args_.dataFragments + args_.parityFragments);
+  for (uint32_t i = 0; i < args_.dataFragments + args_.parityFragments; i++) {
+    auto *fragment = i < args_.dataFragments ? encodedData[i] : encodedParity[i - args_.dataFragments];
+    fragment_metadata_t metaInternal;
+    auto metaRet = liberasurecode_get_fragment_metadata(fragment, &metaInternal);
+    if (metaRet != 0) {
+      return makeError(StorageClientCode::kErasureCodeError,
+                       fmt::format("liberasurecode_get_fragment_metadata error {}, fragment {}", metaRet, i));
+    }
+    FragmentMeta m;
+    m.idx = metaInternal.idx;
+    m.size = metaInternal.size;
+    m.encodingArgs = args_;
+    meta.push_back(m);
+  }
+
+  auto fragments = std::make_unique<EncodeFragments>(shared_from_this(), encodedData, encodedParity, fragmentLen, meta);
+  cleanup.dismiss();
+  return fragments;
 }
 
 Result<std::unique_ptr<IReconstructFragment>> ErasureCode::reconstruct(uint32_t index,
